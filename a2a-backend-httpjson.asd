@@ -1,10 +1,10 @@
 (defsystem "a2a-backend-httpjson"
-  :version "0.2.1"
+  :version "0.2.2"
   :description "HTTP+JSON REST binding for a2a-protocol"
   :author "egao1980"
   :license "MIT"
   :depends-on ("a2a-protocol" "rpc-protocol" "rpc-backend-http"
-               "http-protocol" "http-server-protocol"
+               "http-protocol" (:version "http-server-protocol" "0.8.0")
                "sse-protocol" "babel")
   :properties (:cl-repo (:ci (:with ("dissect"))))
   :serial t

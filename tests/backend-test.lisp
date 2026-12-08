@@ -153,3 +153,19 @@
           (ok (gethash "task" (first events)))
           (ok (gethash "artifactUpdate" (second events)))
           (ok (gethash "statusUpdate" (third events))))))))
+
+(deftest rest-body-limits
+  ;; #7: the body goes through http-server-protocol's reader.
+  (let ((app (a2a-backend-httpjson:make-a2a-app (%agent))))
+    (let ((http-server-protocol:*max-request-body-bytes* 16))
+      (ok (eql 413 (first (funcall app (list :request-method :post
+                                             :path-info "/message:send"
+                                             :raw-body (%send-body "too long a body")
+                                             :headers (%headers)))))
+          "over the limit: 413"))
+    (ok (eql 400 (first (funcall app (list :request-method :post
+                                           :path-info "/message:send"
+                                           :raw-body (coerce #(123 255 125)
+                                                             '(vector (unsigned-byte 8)))
+                                           :headers (%headers)))))
+        "bad UTF-8: 400")))

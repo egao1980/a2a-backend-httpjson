@@ -71,32 +71,6 @@
 (defun %octets-to-string (octets)
   (babel:octets-to-string octets :encoding :utf-8))
 
-(defun %slurp-stream (stream)
-  (if (and (open-stream-p stream)
-           (ignore-errors
-             (let ((et (stream-element-type stream)))
-               (and et (subtypep et 'character)))))
-      (with-output-to-string (out)
-        (loop for c = (read-char stream nil :eof)
-              until (eq c :eof)
-              do (write-char c out)))
-      (let ((bytes (make-array 0 :element-type '(unsigned-byte 8)
-                                  :adjustable t :fill-pointer 0)))
-        (loop for b = (read-byte stream nil :eof)
-              until (eq b :eof)
-              do (vector-push-extend b bytes))
-        (%octets-to-string bytes))))
-
-(defun slurp-env-body (env)
-  (let ((raw (getf env :raw-body)))
-    (cond
-      ((null raw) "")
-      ((stringp raw) raw)
-      ((and (vectorp raw) (not (stringp raw)))
-       (%octets-to-string raw))
-      ((streamp raw) (%slurp-stream raw))
-      (t (princ-to-string raw)))))
-
 (defun %body-string (response)
   (let ((b (http-protocol:response-body response)))
     (cond
@@ -156,7 +130,7 @@
   (%json 200 (a2a-protocol:encode-agent-card card)))
 
 (defun %decode-body (env)
-  (let ((raw (slurp-env-body env)))
+  (let ((raw (http-server-protocol:request-body-text env)))
     (if (plusp (length raw))
         (a2a-protocol:decode-json raw)
         (a2a-protocol:json-object))))
@@ -207,57 +181,62 @@
 (defun make-a2a-app (agent &key card)
   "Clack HTTP+JSON REST app (A2A 1.0).
    POST /message:send, POST /message:stream, GET /tasks, GET /tasks/{id},
-   POST /tasks/{id}:cancel, GET /extendedAgentCard, GET well-known card."
+   POST /tasks/{id}:cancel, GET /extendedAgentCard, GET well-known card.
+   Request bodies: HTTP-SERVER-PROTOCOL:REQUEST-BODY-TEXT (limit
+   *MAX-REQUEST-BODY-BYTES*); a body error answers its status (413, 400, 415)."
   (lambda (env)
-    (block app
-      (let ((path (or (getf env :path-info) "/"))
-            (method (getf env :request-method))
-            (query (%query env)))
-        (when (and (eq method :get) (well-known-card-path-p path))
-          (return-from app
-            (%card-response (or card (a2a-protocol:a2a-agent-card agent)))))
-        (cond
-          ((and (eq method :post) (string= path "/message:send"))
-           (%run agent "SendMessage" (%decode-body env) env))
-          ((and (eq method :post) (string= path "/message:stream"))
-           (%run agent "SendStreamingMessage" (%decode-body env) env))
-          ((and (eq method :get) (string= path "/tasks"))
-           (%run agent "ListTasks"
-                 (a2a-protocol:json-object
-                  "contextId" (or (%q query "contextId") :omit)
-                  "status" (or (%q query "status") :omit)
-                  "pageSize" (let ((n (%q query "pageSize")))
-                               (if n (parse-integer n :junk-allowed t) :omit))
-                  "pageToken" (or (%q query "pageToken") :omit)
-                  "historyLength" (let ((n (%q query "historyLength")))
-                                    (if n (parse-integer n :junk-allowed t) :omit))
-                  "includeArtifacts" (if (equal (%q query "includeArtifacts") "true")
-                                         t :omit)
-                  "statusTimestampAfter" (or (%q query "statusTimestampAfter") :omit))
-                 env))
-          ((and (eq method :get) (string= path "/extendedAgentCard"))
-           (%run agent "GetExtendedAgentCard" (a2a-protocol:json-object) env))
-          ((and (eq method :post) (%ends-with path ":cancel")
-                (let ((id (%task-id-from-path path)))
-                  (when id
-                    (return-from app
-                      (%run agent "CancelTask"
-                            (a2a-protocol:json-object "id" id) env)))))
-           '(404 (:content-type "text/plain") ("not found")))
-          ((and (eq method :get)
-                (let ((id (%task-id-from-path path)))
-                  (when (and id (not (%ends-with path ":cancel")))
-                    (return-from app
-                      (%run agent "GetTask"
-                            (a2a-protocol:json-object
-                             "id" id
-                             "historyLength"
-                             (let ((n (%q query "historyLength")))
-                               (if n (parse-integer n :junk-allowed t) :omit)))
-                            env)))))
-           '(404 (:content-type "text/plain") ("not found")))
-          (t
-           '(404 (:content-type "text/plain") ("not found"))))))))
+    (handler-case
+        (block app
+          (let ((path (or (getf env :path-info) "/"))
+                (method (getf env :request-method))
+                (query (%query env)))
+            (when (and (eq method :get) (well-known-card-path-p path))
+              (return-from app
+                (%card-response (or card (a2a-protocol:a2a-agent-card agent)))))
+            (cond
+              ((and (eq method :post) (string= path "/message:send"))
+               (%run agent "SendMessage" (%decode-body env) env))
+              ((and (eq method :post) (string= path "/message:stream"))
+               (%run agent "SendStreamingMessage" (%decode-body env) env))
+              ((and (eq method :get) (string= path "/tasks"))
+               (%run agent "ListTasks"
+                     (a2a-protocol:json-object
+                      "contextId" (or (%q query "contextId") :omit)
+                      "status" (or (%q query "status") :omit)
+                      "pageSize" (let ((n (%q query "pageSize")))
+                                   (if n (parse-integer n :junk-allowed t) :omit))
+                      "pageToken" (or (%q query "pageToken") :omit)
+                      "historyLength" (let ((n (%q query "historyLength")))
+                                        (if n (parse-integer n :junk-allowed t) :omit))
+                      "includeArtifacts" (if (equal (%q query "includeArtifacts") "true")
+                                             t :omit)
+                      "statusTimestampAfter" (or (%q query "statusTimestampAfter") :omit))
+                     env))
+              ((and (eq method :get) (string= path "/extendedAgentCard"))
+               (%run agent "GetExtendedAgentCard" (a2a-protocol:json-object) env))
+              ((and (eq method :post) (%ends-with path ":cancel")
+                    (let ((id (%task-id-from-path path)))
+                      (when id
+                        (return-from app
+                          (%run agent "CancelTask"
+                                (a2a-protocol:json-object "id" id) env)))))
+               '(404 (:content-type "text/plain") ("not found")))
+              ((and (eq method :get)
+                    (let ((id (%task-id-from-path path)))
+                      (when (and id (not (%ends-with path ":cancel")))
+                        (return-from app
+                          (%run agent "GetTask"
+                                (a2a-protocol:json-object
+                                 "id" id
+                                 "historyLength"
+                                 (let ((n (%q query "historyLength")))
+                                   (if n (parse-integer n :junk-allowed t) :omit)))
+                                env)))))
+               '(404 (:content-type "text/plain") ("not found")))
+              (t
+               '(404 (:content-type "text/plain") ("not found"))))))
+      (http-server-protocol:request-body-error (c)
+        (http-server-protocol:request-body-error-response c)))))
 
 (defun %ensure-http ()
   (unless http-protocol:*http-backend*
