@@ -3,14 +3,19 @@
 (defclass httpjson-a2a-backend (a2a-protocol:a2a-backend)
   ((url :initarg :url :accessor backend-url :initform nil)
    (card :initarg :card :accessor backend-card :initform nil)
+   (headers :initarg :headers :accessor backend-headers :initform nil
+            :documentation "Extra request headers (alist), e.g. credentials.")
    (protocol-version :initarg :protocol-version
                      :accessor backend-protocol-version
                      :initform a2a-protocol:+a2a-protocol-version+)))
 
 (defun make-httpjson-a2a-backend
-    (&key url card (protocol-version a2a-protocol:+a2a-protocol-version+))
+    (&key url card (protocol-version a2a-protocol:+a2a-protocol-version+) headers)
+  "HEADERS (0.3.0): extra request headers, an alist, e.g. credentials the
+server's :AUTHENTICATE reads."
   (make-instance 'httpjson-a2a-backend
-                 :url url :card card :protocol-version protocol-version))
+                 :url url :card card :protocol-version protocol-version
+                 :headers headers))
 
 (defun use-httpjson-a2a-backend (&rest args &key &allow-other-keys)
   (setf a2a-protocol:*a2a-backend* (apply #'make-httpjson-a2a-backend args)))
@@ -20,11 +25,13 @@
   (:documentation "http-rpc-transport that POSTs REST JSON, not a JSON-RPC envelope."))
 
 (defun make-httpjson-rpc-transport
-    (&key url (protocol-version a2a-protocol:+a2a-protocol-version+))
+    (&key url (protocol-version a2a-protocol:+a2a-protocol-version+) headers)
+  "HEADERS (0.3.0): extra request headers, an alist."
   (make-instance 'httpjson-rpc-transport
                  :url url
-                 :headers `(("A2A-Version" . ,protocol-version)
-                            ("accept" . "application/json, text/event-stream"))))
+                 :headers (append headers
+                                  `(("A2A-Version" . ,protocol-version)
+                                    ("accept" . "application/json, text/event-stream")))))
 
 (defun %rest-path (method)
   (cond
@@ -146,11 +153,15 @@
                                  :data (a2a-protocol:encode-json ev))))
                              events)))))
 
-(defun %run (agent method params env)
-  (let ((ver (or (%header env "a2a-version") (%header env "A2A-Version"))))
+(defun %run (agent method params env &optional authenticate)
+  "Dispatch METHOD as the caller AUTHENTICATE (env → principal or NIL) names."
+  (let ((ver (or (%header env "a2a-version") (%header env "A2A-Version")))
+        (principal (and authenticate (funcall authenticate env))))
     (handler-case
-        (let ((result (a2a-protocol:dispatch-a2a-method
-                       agent method params :protocol-version ver)))
+        (let ((result (let ((rpc-protocol:*rpc-principal* principal))
+                        (a2a-protocol:dispatch-a2a-method
+                         agent method params :protocol-version ver
+                         :principal principal))))
           (if (typep result 'a2a-protocol:a2a-stream-result)
               (%sse (a2a-protocol:a2a-stream-events result))
               (%json 200 result)))
@@ -178,12 +189,16 @@
      (subseq path 7))
     (t nil)))
 
-(defun make-a2a-app (agent &key card)
+(defun make-a2a-app (agent &key card authenticate)
   "Clack HTTP+JSON REST app (A2A 1.0).
    POST /message:send, POST /message:stream, GET /tasks, GET /tasks/{id},
    POST /tasks/{id}:cancel, GET /extendedAgentCard, GET well-known card.
    Request bodies: HTTP-SERVER-PROTOCOL:REQUEST-BODY-TEXT (limit
-   *MAX-REQUEST-BODY-BYTES*); a body error answers its status (413, 400, 415)."
+   *MAX-REQUEST-BODY-BYTES*); a body error answers its status (413, 400, 415).
+   AUTHENTICATE (0.3.0): a function of the Clack env → principal or NIL, called
+   once per A2A call; the call runs as that principal (DISPATCH-A2A-METHOD
+   :PRINCIPAL, RPC-PROTOCOL:*RPC-PRINCIPAL* bound too): a task is seen only by
+   the caller that created it. NIL, or no AUTHENTICATE, is the anonymous caller."
   (lambda (env)
     (handler-case
         (block app
@@ -195,9 +210,9 @@
                 (%card-response (or card (a2a-protocol:a2a-agent-card agent)))))
             (cond
               ((and (eq method :post) (string= path "/message:send"))
-               (%run agent "SendMessage" (%decode-body env) env))
+               (%run agent "SendMessage" (%decode-body env) env authenticate))
               ((and (eq method :post) (string= path "/message:stream"))
-               (%run agent "SendStreamingMessage" (%decode-body env) env))
+               (%run agent "SendStreamingMessage" (%decode-body env) env authenticate))
               ((and (eq method :get) (string= path "/tasks"))
                (%run agent "ListTasks"
                      (a2a-protocol:json-object
@@ -211,15 +226,16 @@
                       "includeArtifacts" (if (equal (%q query "includeArtifacts") "true")
                                              t :omit)
                       "statusTimestampAfter" (or (%q query "statusTimestampAfter") :omit))
-                     env))
+                     env
+                     authenticate))
               ((and (eq method :get) (string= path "/extendedAgentCard"))
-               (%run agent "GetExtendedAgentCard" (a2a-protocol:json-object) env))
+               (%run agent "GetExtendedAgentCard" (a2a-protocol:json-object) env authenticate))
               ((and (eq method :post) (%ends-with path ":cancel")
                     (let ((id (%task-id-from-path path)))
                       (when id
                         (return-from app
                           (%run agent "CancelTask"
-                                (a2a-protocol:json-object "id" id) env)))))
+                                (a2a-protocol:json-object "id" id) env authenticate)))))
                '(404 (:content-type "text/plain") ("not found")))
               ((and (eq method :get)
                     (let ((id (%task-id-from-path path)))
@@ -231,7 +247,8 @@
                                  "historyLength"
                                  (let ((n (%q query "historyLength")))
                                    (if n (parse-integer n :junk-allowed t) :omit)))
-                                env)))))
+                                env
+                                authenticate)))))
                '(404 (:content-type "text/plain") ("not found")))
               (t
                '(404 (:content-type "text/plain") ("not found"))))))
@@ -255,9 +272,10 @@
         url)))
 
 (defun %headers (backend)
-  `(("content-type" . "application/json")
-    ("accept" . "application/json, text/event-stream")
-    ("A2A-Version" . ,(backend-protocol-version backend))))
+  (append (backend-headers backend)
+          `(("content-type" . "application/json")
+            ("accept" . "application/json, text/event-stream")
+            ("A2A-Version" . ,(backend-protocol-version backend)))))
 
 (defun %raise-http (res)
   (let* ((status (http-protocol:response-status res))
@@ -317,7 +335,8 @@
           (handler-case
               (let* ((tx (make-httpjson-rpc-transport
                           :url (%ensure-url backend)
-                          :protocol-version (backend-protocol-version backend)))
+                          :protocol-version (backend-protocol-version backend)
+                          :headers (backend-headers backend)))
                      (stream (rpc-protocol:rpc-call-stream
                               "SendStreamingMessage"
                               (a2a-protocol:json-object
@@ -393,9 +412,10 @@
         (funcall (find-symbol "USE-HUNCHENTOOT-BACKEND"
                               :http-server-backend-hunchentoot)))))
 
-(defun serve-a2a-httpjson (agent &key (host "127.0.0.1") (port 8080) card)
+(defun serve-a2a-httpjson (agent &key (host "127.0.0.1") (port 8080) card authenticate)
+  "Serve MAKE-A2A-APP (AUTHENTICATE included) on HOST:PORT. → the server."
   (%ensure-http-server)
-  (http-server-protocol:serve (make-a2a-app agent :card card)
+  (http-server-protocol:serve (make-a2a-app agent :card card :authenticate authenticate)
                               :host host :port port))
 
 (use-httpjson-a2a-backend)

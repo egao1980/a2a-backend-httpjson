@@ -1,9 +1,9 @@
 (defsystem "a2a-backend-httpjson"
-  :version "0.2.2"
+  :version "0.3.0"
   :description "HTTP+JSON REST binding for a2a-protocol"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ("a2a-protocol" "rpc-protocol" "rpc-backend-http"
+  :depends-on ((:version "a2a-protocol" "0.3.0") (:version "rpc-protocol" "0.3.0") "rpc-backend-http"
                "http-protocol" (:version "http-server-protocol" "0.8.0")
                "sse-protocol" "babel")
   :properties (:cl-repo (:ci (:with ("dissect"))))
@@ -17,6 +17,7 @@
   :depends-on ("a2a-backend-httpjson"
                "http-server-backend-hunchentoot"
                "http-backend-async"
+               "event-backend-libuv"
                "http-backend-dexador"
                "event-protocol"
                "usocket"
