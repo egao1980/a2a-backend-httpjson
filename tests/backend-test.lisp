@@ -154,6 +154,89 @@
           (ok (gethash "artifactUpdate" (second events)))
           (ok (gethash "statusUpdate" (third events))))))))
 
+;;; #10: make-a2a-app / serve-a2a-httpjson :authenticate → dispatch-a2a-method :principal.
+
+(defun %header-principal (env)
+  "Test authenticator: the X-Test-Principal header, NIL without one."
+  (gethash "x-test-principal" (getf env :headers)))
+
+(defun %input-required-agent ()
+  (let ((agent (a2a-protocol:make-a2a-agent
+                :name "held"
+                :extended-card (a2a-protocol:make-agent-card :name "private")
+                :handler (lambda (agent message task &key)
+                           (declare (ignore agent message))
+                           (setf (a2a-protocol:a2a-task-state task) :input-required)
+                           task))))
+    (setf (a2a-protocol:agent-card-capabilities (a2a-protocol:a2a-agent-card agent))
+          '(:streaming t :push-notifications nil :extended-agent-card t))
+    agent))
+
+(defun %client (url who)
+  (a2a-backend-httpjson:make-httpjson-a2a-backend
+   :url url :headers (and who (list (cons "X-Test-Principal" who)))))
+
+(defun %not-found-p (thunk)
+  (handler-case (progn (funcall thunk) nil)
+    (a2a-protocol:a2a-error (c)
+      (eql a2a-protocol:+a2a-error-task-not-found+ (a2a-protocol:a2a-error-code c)))))
+
+(defun %task-ids (backend)
+  (map 'list (lambda (task) (gethash "id" task))
+       (gethash "tasks" (a2a-protocol:list-tasks backend))))
+
+(defun %send (backend text)
+  (a2a-protocol:a2a-task-id
+   (a2a-protocol:send-message backend (a2a-protocol:make-a2a-message :text text))))
+
+(deftest live-tasks-are-scoped-to-the-caller
+  (http-server-backend-hunchentoot:use-hunchentoot-backend)
+  (let* ((http-protocol:*http-backend* (http-backend-dexador:make-dexador-backend))
+         (port (%free-port))
+         (server (a2a-backend-httpjson:serve-a2a-httpjson (%input-required-agent)
+                                                          :port port
+                                                          :authenticate #'%header-principal)))
+    (unwind-protect
+         (progn
+           (sleep 0.2)
+           (let* ((url (format nil "http://127.0.0.1:~a" port))
+                  (alice (%client url "alice"))
+                  (bob (%client url "bob"))
+                  (anon (%client url nil))
+                  (a-id (%send alice "A"))
+                  (b-id (%send bob "B"))
+                  (n-id (%send anon "anonymous")))
+             (ok (equal (list a-id) (%task-ids alice)))
+             (ok (equal (list b-id) (%task-ids bob)))
+             (ok (equal (list n-id) (%task-ids anon)) "no credentials: only anonymous tasks")
+             (ok (%not-found-p (lambda () (a2a-protocol:get-task bob a-id))))
+             (ok (%not-found-p (lambda () (a2a-protocol:cancel-task bob a-id))))
+             (ok (%not-found-p (lambda () (a2a-protocol:get-task anon a-id))))
+             (ok (%not-found-p (lambda () (a2a-protocol:get-task alice n-id))))
+             (ok (equal a-id (a2a-protocol:a2a-task-id (a2a-protocol:get-task alice a-id))))
+             (ok (a2a-protocol:cancel-task alice a-id))
+             (testing "the extended card needs an authenticated caller"
+               (flet ((card-status (who)
+                        (http-protocol:response-status
+                         (http:get (format nil "~a/extendedAgentCard" url)
+                                   :headers (and who (list (cons "X-Test-Principal" who)))))))
+                 (ok (= 200 (card-status "alice")))
+                 (ok (/= 200 (card-status nil)))))))
+      (http-server-protocol:stop server))))
+
+(deftest without-authenticate-every-caller-is-anonymous
+  (http-server-backend-hunchentoot:use-hunchentoot-backend)
+  (let ((http-protocol:*http-backend* (http-backend-dexador:make-dexador-backend))
+        (port (%free-port)))
+    (http-server-protocol:with-server
+        (s (a2a-backend-httpjson:make-a2a-app (%input-required-agent))
+           :host "127.0.0.1" :port port)
+      (sleep 0.2)
+      (let* ((url (format nil "http://127.0.0.1:~a" port))
+             (a-id (%send (%client url "alice") "A")))
+        (ok (equal (list a-id) (%task-ids (%client url "bob")))
+            "a header alone proves nothing: both are the anonymous caller")))))
+
 (deftest rest-body-limits
   ;; #7: the body goes through http-server-protocol's reader.
   (let ((app (a2a-backend-httpjson:make-a2a-app (%agent))))
