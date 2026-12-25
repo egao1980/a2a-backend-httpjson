@@ -27,6 +27,7 @@ CI: canned [`cl-repository`](https://github.com/egao1980/cl-repository) (`test-s
 
 ## Changes
 
+- 0.3.1: needs a2a-protocol 0.8.0; lock refreshed, tests pass unchanged (#14).
 - 0.3.0: `:authenticate` passes the caller to `dispatch-a2a-method` (#10); client `:headers`; `serve-a2a-httpjson` exported. Needs rpc-protocol 0.3.0.
 
 ## License
